@@ -147,22 +147,21 @@ def read_records_fast(file_path: str, chunk_size: int = 65536) -> Iterator[int]:
 
 def read_remote_devmem(ssh_host: str, addr: int, size: int) -> subprocess.Popen:
     """Execute mmap read on remote device via SSH, return subprocess with stdout stream."""
-    # Inline script to run on remote device (use double quotes for strings inside)
-    remote_script = (
-        'import mmap,sys,os;'
-        'addr,size=int(sys.argv[1],16),int(sys.argv[2]);'
-        'ps=os.sysconf("SC_PAGE_SIZE");'
-        'aa=addr&~(ps-1);'
-        'off=addr-aa;'
-        'f=open("/dev/mem","rb");'
-        'm=mmap.mmap(f.fileno(),size+off,access=mmap.ACCESS_READ,offset=aa);'
-        'sys.stdout.buffer.write(m[off:off+size]);'
-        'm.close();f.close()'
-    )
-    # Build full remote command with proper quoting
-    remote_cmd = f"python3 -c '{remote_script}' {hex(addr)} {size}"
-    cmd = ['ssh', ssh_host, remote_cmd]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Script to run on remote device - sent via stdin to avoid shell escaping issues
+    remote_script = f'''\
+import mmap, os, sys
+addr, size = {addr}, {size}
+ps = os.sysconf("SC_PAGE_SIZE")
+aa = addr & ~(ps - 1)
+off = addr - aa
+with open("/dev/mem", "rb") as f:
+    with mmap.mmap(f.fileno(), size + off, access=mmap.ACCESS_READ, offset=aa) as m:
+        sys.stdout.buffer.write(m[off:off + size])
+'''
+    cmd = ['ssh', ssh_host, 'python3']
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc.stdin.write(remote_script.encode())
+    proc.stdin.close()
     return proc
 
 
@@ -496,32 +495,29 @@ def main():
     )
     parser.add_argument(
         "--addr",
-        help="Physical memory address (hex, e.g., 0x80000000). Required with --ssh."
+        default="0x30000000",
+        help="Physical memory address (hex, e.g., 0x80000000). Default: 0x30000000"
     )
     parser.add_argument(
-        "--size",
-        help="Number of bytes to read (decimal or hex, e.g., 134217728 or 0x8000000). Required with --ssh."
+        "--records",
+        default="0x1000000",
+        help="Number of 8-byte records to read (decimal or hex). Default: 0x1000000 (128MB)"
     )
 
     args = parser.parse_args()
 
-    # Validate SSH mode arguments
+    # Validate arguments
     if args.ssh:
-        if not args.addr:
-            print("Error: --addr is required when using --ssh", file=sys.stderr)
-            sys.exit(1)
-        if not args.size:
-            print("Error: --size is required when using --ssh", file=sys.stderr)
-            sys.exit(1)
         try:
             addr = int(args.addr, 16) if args.addr.startswith('0x') else int(args.addr)
         except ValueError:
             print(f"Error: Invalid address: {args.addr}", file=sys.stderr)
             sys.exit(1)
         try:
-            size = int(args.size, 16) if args.size.startswith('0x') else int(args.size)
+            records = int(args.records, 16) if args.records.startswith('0x') else int(args.records)
+            size = records * 8
         except ValueError:
-            print(f"Error: Invalid size: {args.size}", file=sys.stderr)
+            print(f"Error: Invalid records: {args.records}", file=sys.stderr)
             sys.exit(1)
     else:
         if not args.input:
@@ -565,7 +561,7 @@ def main():
     try:
         if args.ssh:
             print(f"Connecting to {args.ssh}...")
-            print(f"Reading {size} bytes from address {args.addr}")
+            print(f"Reading {records} records ({size} bytes) from address {args.addr}")
             proc = read_remote_devmem(args.ssh, addr, size)
             try:
                 record_count = process_fast(
